@@ -1,0 +1,464 @@
+name: Build APK
+
+# Crewing Flight Deck: this one file contains the whole Android app project.
+# Upload your Crewing-Flight-Deck.html to the main folder of this repository and the APK builds by itself.
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Find the app page
+        id: page
+        run: |
+          f=$(ls *.html 2>/dev/null | head -n 1)
+          if [ -z "$f" ]; then
+            echo "No .html file yet. Upload Crewing-Flight-Deck.html to the main folder and the build starts again."
+            echo "found=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "Using $f"
+            echo "file=$f" >> "$GITHUB_OUTPUT"
+            echo "found=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Write the Android project
+        if: steps.page.outputs.found == 'yes'
+        run: |
+          mkdir -p "$(dirname 'android/settings.gradle.kts')"
+          cat > 'android/settings.gradle.kts' <<'EOF_CFD'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "CFDOnline"
+          include(":app")
+          EOF_CFD
+          mkdir -p "$(dirname 'android/build.gradle.kts')"
+          cat > 'android/build.gradle.kts' <<'EOF_CFD'
+          plugins {
+              id("com.android.application") version "8.7.3" apply false
+          }
+          EOF_CFD
+          mkdir -p "$(dirname 'android/gradle.properties')"
+          cat > 'android/gradle.properties' <<'EOF_CFD'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/build.gradle.kts')"
+          cat > 'android/app/build.gradle.kts' <<'EOF_CFD'
+          plugins {
+              id("com.android.application")
+          }
+
+          android {
+              namespace = "com.crew.cfdonline"
+              compileSdk = 35
+
+              defaultConfig {
+                  applicationId = "com.crew.cfdonline"
+                  minSdk = 26
+                  targetSdk = 35
+                  // Each GitHub build gets a higher number, so a new APK installs over the old one.
+                  versionCode = 100 + (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+                  versionName = "2." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
+              }
+
+              // One fixed key for every build: updates install over the old app and keep your saved roster.
+              signingConfigs {
+                  create("crewing") {
+                      storeFile = file("crewing.jks")
+                      storePassword = "crewingfd"
+                      keyAlias = "crewing"
+                      keyPassword = "crewingfd"
+                  }
+              }
+
+              buildTypes {
+                  getByName("release") {
+                      isMinifyEnabled = false
+                      signingConfig = signingConfigs.getByName("crewing")
+                  }
+                  getByName("debug") {
+                      signingConfig = signingConfigs.getByName("crewing")
+                  }
+              }
+
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+          }
+
+          dependencies {
+              implementation("androidx.core:core:1.13.1")
+          }
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/AndroidManifest.xml')"
+          cat > 'android/app/src/main/AndroidManifest.xml' <<'EOF_CFD'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.INTERNET" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.VIBRATE" />
+
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="@string/app_name"
+                  android:theme="@style/AppTheme">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver android:name=".CalloutReceiver" android:exported="false" />
+
+                  <provider
+                      android:name="androidx.core.content.FileProvider"
+                      android:authorities="com.crew.cfdonline.files"
+                      android:exported="false"
+                      android:grantUriPermissions="true">
+                      <meta-data
+                          android:name="android.support.FILE_PROVIDER_PATHS"
+                          android:resource="@xml/file_paths" />
+                  </provider>
+              </application>
+          </manifest>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/java/com/crew/cfdonline/MainActivity.java')"
+          cat > 'android/app/src/main/java/com/crew/cfdonline/MainActivity.java' <<'EOF_CFD'
+          package com.crew.cfdonline;
+
+          import android.app.Activity;
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.os.Build;
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.webkit.JavascriptInterface;
+          import android.webkit.ValueCallback;
+          import android.webkit.WebChromeClient;
+          import android.webkit.WebSettings;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.CookieManager;
+
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.nio.charset.StandardCharsets;
+
+          public class MainActivity extends Activity {
+              private static final int PICK_FILE = 41;
+              // The Claude version of Crewing Flight Deck: updates by itself and syncs with your Claude account
+              static final String APP_URL = "https://claude.ai/artifact/ELXhmLcYJzZptTKKMXwq57";
+              private WebView web;
+              private ValueCallback<Uri[]> pendingPick;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  CalloutReceiver.ensureChannel(this);
+                  if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 7);
+                  }
+                  web = new WebView(this);
+                  setContentView(web);
+
+                  WebSettings s = web.getSettings();
+                  s.setJavaScriptEnabled(true);
+                  s.setDomStorageEnabled(true);          // keeps the roster saved on the phone
+                  s.setAllowFileAccess(true);
+                  s.setDatabaseEnabled(true);
+                  s.setUserAgentString(s.getUserAgentString().replace("; wv", ""));
+                  CookieManager.getInstance().setAcceptCookie(true);
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+
+                  web.addJavascriptInterface(new Bridge(), "AndroidBridge");
+
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override
+                      public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                          Uri u = r.getUrl();
+                          String h = u.getHost() == null ? "" : u.getHost();
+                          if (h.endsWith("claude.ai") || h.endsWith("anthropic.com") || h.endsWith("claudeusercontent.com")) return false;
+                          startActivity(new Intent(Intent.ACTION_VIEW, u)); // open web links outside the app
+                          return true;
+                      }
+                  });
+
+                  web.setWebChromeClient(new WebChromeClient() {
+                      @Override
+                      public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
+                          if (pendingPick != null) pendingPick.onReceiveValue(null);
+                          pendingPick = cb;
+                          try {
+                              startActivityForResult(p.createIntent(), PICK_FILE);
+                          } catch (Exception e) {
+                              pendingPick = null;
+                              return false;
+                          }
+                          return true;
+                      }
+                  });
+
+                  if (state != null) web.restoreState(state);
+                  else web.loadUrl(APP_URL);
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req == PICK_FILE && pendingPick != null) {
+                      pendingPick.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+                      pendingPick = null;
+                  }
+                  super.onActivityResult(req, res, data);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  CookieManager.getInstance().flush();
+              }
+
+              @Override
+              protected void onSaveInstanceState(Bundle out) {
+                  super.onSaveInstanceState(out);
+                  web.saveState(out);
+              }
+
+              @Override
+              public void onBackPressed() {
+                  if (web.canGoBack()) web.goBack();
+                  else super.onBackPressed();
+              }
+
+              /** Called from the page for things a WebView can't do on its own. */
+              class Bridge {
+                  @JavascriptInterface
+                  public void copy(String text) {
+                      ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                      cm.setPrimaryClip(ClipData.newPlainText("Roster", text));
+                  }
+
+                  /** Schedules phone notifications for upcoming standby callouts: [{id, at, title, text}]. */
+                  @JavascriptInterface
+                  public void schedule(String json) {
+                      try {
+                          AlarmManager am = (AlarmManager) getSystemService(Context.ALARM_SERVICE);
+                          android.content.SharedPreferences prefs = getSharedPreferences("callouts", MODE_PRIVATE);
+                          for (String old : prefs.getStringSet("ids", new java.util.HashSet<>())) {
+                              am.cancel(pending(Integer.parseInt(old), "", ""));
+                          }
+                          java.util.Set<String> ids = new java.util.HashSet<>();
+                          JSONArray a = new JSONArray(json);
+                          for (int k = 0; k < a.length(); k++) {
+                              JSONObject o = a.getJSONObject(k);
+                              int nid = o.getString("id").hashCode() & 0x7fffffff;
+                              am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, o.getLong("at"), pending(nid, o.optString("title"), o.optString("text")));
+                              ids.add(String.valueOf(nid));
+                          }
+                          prefs.edit().putStringSet("ids", ids).apply();
+                      } catch (Exception ignored) { }
+                  }
+
+                  private PendingIntent pending(int nid, String title, String text) {
+                      Intent i = new Intent(MainActivity.this, CalloutReceiver.class);
+                      i.putExtra("nid", nid).putExtra("title", title).putExtra("text", text);
+                      return PendingIntent.getBroadcast(MainActivity.this, nid, i, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  }
+
+                  @JavascriptInterface
+                  public void saveFile(String name, String data, String mime) {
+                      try {
+                          File dir = new File(getCacheDir(), "shared");
+                          dir.mkdirs();
+                          File f = new File(dir, name.replaceAll("[^A-Za-z0-9._-]", "_"));
+                          try (FileOutputStream o = new FileOutputStream(f)) {
+                              o.write(data.getBytes(StandardCharsets.UTF_8));
+                          }
+                          Uri uri = androidx.core.content.FileProvider.getUriForFile(MainActivity.this, "com.crew.cfdonline.files", f);
+                          Intent send = new Intent(Intent.ACTION_SEND);
+                          send.setType(mime);
+                          send.putExtra(Intent.EXTRA_STREAM, uri);
+                          send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                          runOnUiThread(() -> startActivity(Intent.createChooser(send, "Add roster to calendar")));
+                      } catch (Exception ignored) { }
+                  }
+              }
+          }
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/java/com/crew/cfdonline/CalloutReceiver.java')"
+          cat > 'android/app/src/main/java/com/crew/cfdonline/CalloutReceiver.java' <<'EOF_CFD'
+          package com.crew.cfdonline;
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          /** Shows the "crew control calling" notification when a scheduled standby callout fires. */
+          public class CalloutReceiver extends BroadcastReceiver {
+              static final String CHANNEL = "callouts";
+
+              static void ensureChannel(Context c) {
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  if (nm.getNotificationChannel(CHANNEL) == null) {
+                      NotificationChannel ch = new NotificationChannel(CHANNEL, "Standby callouts", NotificationManager.IMPORTANCE_HIGH);
+                      ch.setDescription("Crew control callouts during standby");
+                      ch.enableVibration(true);
+                      nm.createNotificationChannel(ch);
+                  }
+              }
+
+              @Override
+              public void onReceive(Context c, Intent i) {
+                  ensureChannel(c);
+                  Intent open = new Intent(c, MainActivity.class);
+                  open.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                  PendingIntent pi = PendingIntent.getActivity(c, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Notification n = new Notification.Builder(c, CHANNEL)
+                          .setSmallIcon(R.drawable.ic_stat_callout)
+                          .setContentTitle(i.getStringExtra("title"))
+                          .setContentText(i.getStringExtra("text"))
+                          .setCategory(Notification.CATEGORY_CALL)
+                          .setContentIntent(pi)
+                          .setAutoCancel(true)
+                          .build();
+                  NotificationManager nm = c.getSystemService(NotificationManager.class);
+                  try { nm.notify(i.getIntExtra("nid", 1), n); } catch (SecurityException ignored) { }
+              }
+          }
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/xml/file_paths.xml')"
+          cat > 'android/app/src/main/res/xml/file_paths.xml' <<'EOF_CFD'
+          <?xml version="1.0" encoding="utf-8"?>
+          <paths>
+              <cache-path name="shared" path="shared/" />
+          </paths>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/values/strings.xml')"
+          cat > 'android/app/src/main/res/values/strings.xml' <<'EOF_CFD'
+          <resources>
+              <string name="app_name">Flight Deck Online</string>
+          </resources>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/values/styles.xml')"
+          cat > 'android/app/src/main/res/values/styles.xml' <<'EOF_CFD'
+          <resources>
+              <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+                  <item name="android:statusBarColor">#FFFFFF</item>
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:navigationBarColor">#FFFFFF</item>
+              </style>
+          </resources>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/values-v29/styles.xml')"
+          cat > 'android/app/src/main/res/values-v29/styles.xml' <<'EOF_CFD'
+          <resources>
+              <!-- Follows the phone's light/dark setting (Android 10+); the app's page follows it too -->
+              <style name="AppTheme" parent="android:Theme.DeviceDefault.DayNight">
+                  <item name="android:windowActionBar">false</item>
+                  <item name="android:windowNoTitle">true</item>
+                  <item name="android:forceDarkAllowed">false</item>
+              </style>
+          </resources>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/values/colors.xml')"
+          cat > 'android/app/src/main/res/values/colors.xml' <<'EOF_CFD'
+          <resources>
+              <color name="icon_bg">#B39257</color>
+          </resources>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml')"
+          cat > 'android/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml' <<'EOF_CFD'
+          <?xml version="1.0" encoding="utf-8"?>
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/icon_bg" />
+              <foreground android:drawable="@drawable/ic_launcher_fg" />
+          </adaptive-icon>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/drawable/ic_launcher_fg.xml')"
+          cat > 'android/app/src/main/res/drawable/ic_launcher_fg.xml' <<'EOF_CFD'
+          <?xml version="1.0" encoding="utf-8"?>
+          <!-- Calendar page with an amber "off" strip: matches the app -->
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp"
+              android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M34,36h40a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4h-40a4,4 0,0 1,-4 -4v-32a4,4 0,0 1,4 -4z"/>
+              <path android:fillColor="#2B3784" android:pathData="M30,46h48v3h-48z"/>
+              <path android:fillColor="#F2B33A" android:pathData="M36,54h16v5h-16z"/>
+              <path android:fillColor="#E4E9FD" android:pathData="M56,54h16v5h-16z"/>
+              <path android:fillColor="#E4E9FD" android:pathData="M36,63h36v7h-36z"/>
+              <path android:fillColor="#FFFFFF" android:pathData="M41,31h4v9h-4zM63,31h4v9h-4z"/>
+          </vector>
+          EOF_CFD
+          mkdir -p "$(dirname 'android/app/src/main/res/drawable/ic_stat_callout.xml')"
+          cat > 'android/app/src/main/res/drawable/ic_stat_callout.xml' <<'EOF_CFD'
+          <?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:fillColor="#FFFFFFFF" android:pathData="M6.6,10.8c1.4,2.8 3.8,5.1 6.6,6.6l2.2,-2.2c0.3,-0.3 0.7,-0.4 1,-0.2 1.1,0.4 2.3,0.6 3.6,0.6 0.6,0 1,0.4 1,1V20c0,0.6 -0.4,1 -1,1C10.6,21 3,13.4 3,4c0,-0.6 0.4,-1 1,-1h3.5c0.6,0 1,0.4 1,1 0,1.3 0.2,2.5 0.6,3.6 0.1,0.3 0,0.7 -0.2,1L6.6,10.8z"/>
+          </vector>
+          EOF_CFD
+          echo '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' | base64 -d > android/app/crewing.jks
+          mkdir -p android/app/src/main/assets
+          cp "${{ steps.page.outputs.file }}" android/app/src/main/assets/index.html
+
+      - uses: actions/setup-java@v4
+        if: steps.page.outputs.found == 'yes'
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        if: steps.page.outputs.found == 'yes'
+        with:
+          gradle-version: '8.9'
+
+      - name: Build APK
+        if: steps.page.outputs.found == 'yes'
+        working-directory: android
+        run: |
+          gradle assembleRelease --no-daemon
+          cp app/build/outputs/apk/release/app-release.apk ../FlightDeckOnline.apk
+
+      - name: Publish download link
+        if: steps.page.outputs.found == 'yes'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_id }}
+          name: Flight Deck Online ${{ github.run_number }}
+          body: "Tap FlightDeckOnline.apk below to download, then open it to install."
+          files: FlightDeckOnline.apk
+          make_latest: true
